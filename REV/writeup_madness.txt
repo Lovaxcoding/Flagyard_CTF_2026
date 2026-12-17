@@ -1,0 +1,168 @@
+Writeup — Crackme VM (shellcode.bin)
+====================================
+
+1. Analyse rapide
+-----------------
+Le programme attend un fichier shellcode :
+
+    Usage: ./crackme <shellcode.bin>
+
+Il lit un fichier de taille 1 à 0xE00 octets, puis demande une clé.
+La clé doit être exactement 32 caractères hexadécimaux, soit 16 octets.
+
+Ensuite, le programme lance une petite machine virtuelle (VM) :
+
+- mémoire VM : 0x1000 octets
+- shellcode chargé à l'offset 0x200
+- clé utilisateur copiée à l'offset 0x20
+- IP initial : 0x210
+- registre accumulateur : A
+- registre compteur : C
+- flags : ZF, CF
+
+Le shellcode réel commence donc à l'offset 0x10 du fichier :
+les 16 premiers octets servent à vérifier la clé.
+
+2. Vérification de la clé
+--------------------------
+L'opcode 0xC0 vérifie la clé.
+
+À partir des 16 octets de clé, le programme calcule :
+
+    c = 0
+    pour i de 0 à 15 :
+        b[i] = ((c + 0x3b) & 0xff) ^ key[i]
+        c = (c + b[i]) & 0xff
+
+Puis il compare b[] aux 16 premiers octets du shellcode, notés H[] :
+
+    pour i de 0 à 7 :
+        H[2*i]   == b[2*i+1]
+        H[2*i+1] == ((((b[2*i] * 2) & 0xff) ^ 0x76) + (5 + i)) ^ b[2*i]
+
+Donc les 16 premiers octets du fichier shellcode.bin encodent la clé.
+
+3. Récupération de la clé
+--------------------------
+Script Python pour retrouver la clé depuis shellcode.bin :
+
+------------------------------------------------------------
+from itertools import product
+
+def candidates_even(target, c):
+    res = []
+    for x in range(256):
+        v = ((((x * 2) & 0xff) ^ 0x76) + c) & 0xff
+        v ^= x
+        if v == target:
+            res.append(x)
+    return res
+
+def key_from_b(b):
+    k = []
+    s = 0
+    for bi in b:
+        k.append(bi ^ ((s + 0x3b) & 0xff))
+        s = (s + bi) & 0xff
+    return bytes(k)
+
+def recover_keys(shellcode):
+    H = shellcode[:16]
+    b = [0] * 16
+    choices = []
+
+    for i in range(8):
+        b[2*i + 1] = H[2*i]
+        choices.append(candidates_even(H[2*i + 1], 5 + i))
+
+    keys = set()
+
+    for combo in product(*choices):
+        for i, x in enumerate(combo):
+            b[2*i] = x
+        keys.add(key_from_b(b).hex())
+
+    return sorted(keys)
+
+data = open("shellcode.bin", "rb").read()
+for k in recover_keys(data):
+    print(k)
+------------------------------------------------------------
+
+Lancer :
+
+    python3 recover_key.py
+
+Cela affiche une ou plusieurs clés hexadécimales de 32 caractères.
+
+4. Vérification / construction de l'en-tête
+-------------------------------------------
+Pour construire les 16 premiers octets du shellcode à partir d'une clé :
+
+------------------------------------------------------------
+def header_from_key(key_hex):
+    key = bytes.fromhex(key_hex)
+    b = []
+    c = 0
+
+    for k in key:
+        x = ((c + 0x3b) & 0xff) ^ k
+        b.append(x)
+        c = (c + x) & 0xff
+
+    H = []
+    for i in range(8):
+        H.append(b[2*i + 1])
+        v = ((((b[2*i] * 2) & 0xff) ^ 0x76) + (5 + i)) & 0xff
+        v ^= b[2*i]
+        H.append(v)
+
+    return bytes(H)
+
+print(header_from_key("00112233445566778899aabbccddeeff").hex())
+------------------------------------------------------------
+
+5. Jeu d'instructions de la VM
+------------------------------
+Opcode   Rôle probable
+------   ------------------------------------------------------
+0x02     Fin / si A != 0, déchiffre et affiche le flag
+0x05     A = imm8
+0x06     A = mem[imm8]
+0x07     ZF = (A == mem[imm8])
+0x08     ZF = (A == imm8)
+0x09     mem[imm8] = A
+0x0A     A = A << 1, mise à jour de CF et ZF
+0x21     JMP addr16 little-endian
+0x41     A ^= imm8, mise à jour de ZF
+0x4A     A = A + CF + imm8, mise à jour de CF et ZF
+0x86     mem[imm8] = C
+0xA2     C = imm8
+0xC0     Vérification de la clé
+0xCA     C--, mise à jour de ZF
+0xD0     JNZ rel8 : saute si ZF == 0
+0xE6     mem[imm8]++, mise à jour de ZF
+0xE8     C++, mise à jour de ZF
+0xF0     JZ rel8 : saute si ZF != 0
+
+6. Déroulement de la résolution
+-------------------------------
+1. Lire les 16 premiers octets de shellcode.bin.
+2. Utiliser le script pour retrouver la clé hexadécimale.
+3. Lancer le binaire :
+
+       ./crackme shellcode.bin
+
+4. Saisir la clé de 32 caractères hexadécimaux.
+5. Si la clé est correcte, la VM exécute la routine de déchiffrement
+   et affiche le flag.
+6. Si la clé est incorrecte, le programme affiche :
+
+       wrong key
+
+7. Conclusion
+-------------
+Le crackme est une petite VM qui vérifie une clé de 16 octets encodée
+dans les 16 premiers octets du shellcode. Une fois la clé retrouvée
+depuis shellcode.bin, il suffit de la fournir au programme pour que
+la VM déchiffre et affiche le flag.
